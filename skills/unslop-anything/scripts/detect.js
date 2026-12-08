@@ -6413,6 +6413,17 @@ const rules = [
           if (!inPlaceholder(m.index)) hits.push(m.index);
         }
       }
+      // Only a literal image src is a shipped placeholder; a fallback can be intentional (#1031).
+      for (const tag of matches(/<(?:img|Image|AvatarImage)(?=[\s/>])/, code)) {
+        const start = tag.index + tag[0].length;
+        const end = tagEnd(code, start);
+        if (end < 0) continue;
+        const attrs = code.slice(start, end);
+        const own = ownTagAttributeScanner(attrs, 0);
+        for (const src of matches(/\ssrc\s*=\s*(["'])\/placeholder(?:\.svg|\.jpg|-user\.jpg|-logo\.(?:svg|png))(?:\?[^"'\s]*)?\1/, attrs)) {
+          if (own(src.index)) hits.push(start + src.index + 1);
+        }
+      }
       return hits;
     },
   },
