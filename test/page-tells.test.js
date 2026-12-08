@@ -66,6 +66,8 @@ test("placeholder-content reads literal v0 image sources but leaves fallbacks al
   for (const tag of ["img", "Image", "AvatarImage"]) {
     for (const path of ["/placeholder.svg?height=400&width=600", "/placeholder.svg", "/placeholder.jpg", "/placeholder-user.jpg", "/placeholder-logo.svg", "/placeholder-logo.png"]) {
       assert.ok(flagged(`<${tag} src="${path}" />`));
+      assert.ok(flagged(`<${tag} src={"${path}"} />`));
+      assert.ok(flagged(`<${tag} src={'${path}'} />`));
     }
     for (const expr of ['post.image || "/placeholder.svg"', 'post.image ?? "/placeholder.svg"']) {
       assert.ok(!flagged(`<${tag} src={${expr}} />`));
