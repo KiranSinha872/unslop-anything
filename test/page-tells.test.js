@@ -102,6 +102,18 @@ test("hidden-at-rest reads AOS's two-class pair", () => {
   assert.deepStrictEqual(rulesFor(".gsap-fade { opacity: 0; }\n.gsap-fade.is-in { opacity: 1; }\n"), ["hidden-at-rest"]);
 });
 
+test("hidden-at-rest respects scripting media guards (issue #1032)", () => {
+  for (const [hide, show] of [["opacity: 0", "opacity: 1"], ["visibility: hidden", "visibility: visible"]]) {
+    const reveal = `.reveal { ${hide} }\n.reveal.is-visible { ${show} }\n`;
+    const check = (css) => linesFor("hidden-at-rest", css, "a.css");
+    assert.deepStrictEqual(check(`@media (scripting: enabled) {\n${reveal}}`), []);
+    assert.deepStrictEqual(check(`${reveal}@media (scripting: none) { .reveal { ${show} } }`), []);
+    assert.deepStrictEqual(check(`${reveal}@media (scripting: none) { .other { ${show} } }`), [1]);
+    assert.deepStrictEqual(check(`@media (prefers-reduced-motion: no-preference) {\n${reveal}}`), [2]);
+    assert.deepStrictEqual(check(reveal), [1]);
+  }
+});
+
 test("hidden-at-rest flags a reveal class that only a script makes visible", () => {
   const shown = ".reveal { opacity: 0; transform: translateY(16px); }\n.reveal.is-visible { opacity: 1; transform: none; }\n";
   assert.deepStrictEqual(linesFor("hidden-at-rest", shown, "a.css"), [1]);

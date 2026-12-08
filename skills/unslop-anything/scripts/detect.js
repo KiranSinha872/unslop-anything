@@ -6422,10 +6422,10 @@ const rules = [
     severity: "noticeable",
     stacks: ["web", "css"],
     message: "Content hidden until a script adds a class. If the script fails or runs late, the page shows nothing there.",
-    fix: "Make it visible by default. Hide it only under a class the script sets first (.js .reveal), animate from visible with @starting-style, or drop the reveal.",
+    fix: "Make it visible by default. Hide it only under a class the script sets first (.js .reveal) or @media (scripting: enabled), animate from visible with @starting-style, or drop the reveal.",
     find({ code, stack }) {
       const hits = [];
-      const hides = /(?:^|[;\s])(?:opacity\s*:\s*0(?:\.0*)?%?|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?=;|$)/;
+      const hides = /(?:^|[;\s])(?:(opacity)\s*:\s*0(?:\.0*)?%?|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?=;|$)/;
       const shows = /(?:^|[;\s])(?:opacity\s*:\s*(?:1(?:\.0*)?|100%)|visibility\s*:\s*visible)\s*(?:!important\s*)?(?=;|$)/;
       const skip = /:(?:hover|focus|active|checked|disabled|empty|not|has|target|placeholder|invalid|focus-within|focus-visible|is|where)\b|::|\[(?:hidden|aria-|data-state|open|x-cloak)|(?:^|[\s.#])(?:html\.)?(?:js|has-js|js-enabled|no-js)(?![\w-])|-(?:enter|leave|appear|exit)(?:-from|-to|-active|-done)?(?![\w-])/i;
       const reveal = /\.[\w-]*(?:reveal|fade|animate|anim|in-?view|aos|on-?scroll|scroll-?in|slide-?(?:in|up)|stagger|observe|gsap)[\w-]*|\[data-(?:aos|animate|reveal|sal|scroll|anim|gsap)/i;
@@ -6434,12 +6434,19 @@ const rules = [
         if (/@starting-style\b|animation-timeline\s*:/.test(sheet.text)) continue;
         const rules = styleRules(sheet.text).map((r) => ({ ...r, body: sheet.text.slice(r.start, r.end) }));
         const shown = rules.filter((r) => shows.test(r.body)).flatMap((r) => splitCssValue(r.prelude, ",").map((s) => s.trim()));
+        // A no-script override keeps the same selector visible without JavaScript (#1032).
+        const noScript = rules.filter((r) => r.conditions.length === 1 && /^@media\s*\(\s*scripting\s*:\s*none\s*\)$/.test(r.conditions[0]));
         for (const r of rules) {
           const hide = hides.exec(r.body);
           if (!hide || /(?:^|[;\s])animation(?:-name)?\s*:/.test(r.body)) continue;
           if (r.conditions.some((c) => /prefers-reduced-motion\s*:\s*reduce|\bprint\b/.test(c))) continue;
+          if (r.conditions.some((c) => /^@media\s*\(\s*scripting\s*:\s*enabled\s*\)$/.test(c))) continue;
           const revealed = splitCssValue(r.prelude, ",").map((s) => s.trim()).some((s) => {
             if (!s || skip.test(s)) return false;
+            const restores = hide[1] ? /(?:^|[;\s])opacity\s*:\s*(?:1(?:\.0*)?|100%)\s*(?:!important\s*)?(?=;|$)/
+              : /(?:^|[;\s])visibility\s*:\s*visible\s*(?:!important\s*)?(?=;|$)/;
+            if (noScript.some((override) => override.start > r.start && restores.test(override.body)
+              && splitCssValue(override.prelude, ",").some((selector) => selector.trim() === s))) return false;
             const last = lastCompound(s);
             if (!reveal.test(last)) return false;
             // AOS pairs two different classes: .aos-init hides and .aos-animate shows.
