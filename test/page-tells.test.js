@@ -107,11 +107,19 @@ test("hidden-at-rest respects scripting media guards (issue #1032)", () => {
     const reveal = `.reveal { ${hide} }\n.reveal.is-visible { ${show} }\n`;
     const check = (css) => linesFor("hidden-at-rest", css, "a.css");
     assert.deepStrictEqual(check(`@media (scripting: enabled) {\n${reveal}}`), []);
+    assert.deepStrictEqual(check(`@media (scripting: enabled) and (min-width: 600px) {\n${reveal}}`), []);
+    assert.deepStrictEqual(check(`@media (scripting: enabled), (min-width: 600px) {\n${reveal}}`), [2]);
     assert.deepStrictEqual(check(`${reveal}@media (scripting: none) { .reveal { ${show} } }`), []);
     assert.deepStrictEqual(check(`${reveal}@media (scripting: none) { .other { ${show} } }`), [1]);
     assert.deepStrictEqual(check(`@media (prefers-reduced-motion: no-preference) {\n${reveal}}`), [2]);
     assert.deepStrictEqual(check(reveal), [1]);
   }
+  const both = ".reveal { opacity: 0; visibility: hidden; }\n.reveal.is-visible { opacity: 1; visibility: visible; }\n";
+  assert.deepStrictEqual(linesFor("hidden-at-rest", `${both}@media (scripting: none) { .reveal { opacity: 1; } }`, "a.css"), [1]);
+  assert.deepStrictEqual(linesFor("hidden-at-rest", `${both}@media (scripting: none) { .reveal { opacity: 1; visibility: visible; } }`, "a.css"), []);
+  const imp = ".reveal { opacity: 0 !important; }\n.reveal.is-visible { opacity: 1 !important; }\n";
+  assert.deepStrictEqual(linesFor("hidden-at-rest", `${imp}@media (scripting: none) { .reveal { opacity: 1; } }`, "a.css"), [1]);
+  assert.deepStrictEqual(linesFor("hidden-at-rest", `${imp}@media (scripting: none) { .reveal { opacity: 1 !important; } }`, "a.css"), []);
 });
 
 test("hidden-at-rest flags a reveal class that only a script makes visible", () => {

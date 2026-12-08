@@ -6436,16 +6436,24 @@ const rules = [
         const shown = rules.filter((r) => shows.test(r.body)).flatMap((r) => splitCssValue(r.prelude, ",").map((s) => s.trim()));
         // A no-script override keeps the same selector visible without JavaScript (#1032).
         const noScript = rules.filter((r) => r.conditions.length === 1 && /^@media\s*\(\s*scripting\s*:\s*none\s*\)$/.test(r.conditions[0]));
+        const requiresScripting = (c) => /^@media\s+/i.test(c.trim())
+          && splitCssValue(c.trim().replace(/^@media\s+/i, ""), ",").every((b) => !/\bor\b/i.test(b) && /\(\s*scripting\s*:\s*enabled\s*\)/i.test(b));
         for (const r of rules) {
           const hide = hides.exec(r.body);
           if (!hide || /(?:^|[;\s])animation(?:-name)?\s*:/.test(r.body)) continue;
           if (r.conditions.some((c) => /prefers-reduced-motion\s*:\s*reduce|\bprint\b/.test(c))) continue;
-          if (r.conditions.some((c) => /^@media\s*\(\s*scripting\s*:\s*enabled\s*\)$/.test(c))) continue;
+          if (r.conditions.some(requiresScripting)) continue;
+          const hideOpacity = /(?:^|[;\s])opacity\s*:\s*0(?:\.0*)?%?\s*(!important\s*)?(?=;|$)/.exec(r.body);
+          const hideVis = /(?:^|[;\s])visibility\s*:\s*hidden\s*(!important\s*)?(?=;|$)/.exec(r.body);
+          const restoresAll = (body) => (!hideOpacity || (hideOpacity[1]
+            ? /(?:^|[;\s])opacity\s*:\s*(?:1(?:\.0*)?|100%)\s*!important\s*(?=;|$)/
+            : /(?:^|[;\s])opacity\s*:\s*(?:1(?:\.0*)?|100%)\s*(?:!important\s*)?(?=;|$)/).test(body))
+            && (!hideVis || (hideVis[1]
+              ? /(?:^|[;\s])visibility\s*:\s*visible\s*!important\s*(?=;|$)/
+              : /(?:^|[;\s])visibility\s*:\s*visible\s*(?:!important\s*)?(?=;|$)/).test(body));
           const revealed = splitCssValue(r.prelude, ",").map((s) => s.trim()).some((s) => {
             if (!s || skip.test(s)) return false;
-            const restores = hide[1] ? /(?:^|[;\s])opacity\s*:\s*(?:1(?:\.0*)?|100%)\s*(?:!important\s*)?(?=;|$)/
-              : /(?:^|[;\s])visibility\s*:\s*visible\s*(?:!important\s*)?(?=;|$)/;
-            if (noScript.some((override) => override.start > r.start && restores.test(override.body)
+            if (noScript.some((override) => override.start > r.start && restoresAll(override.body)
               && splitCssValue(override.prelude, ",").some((selector) => selector.trim() === s))) return false;
             const last = lastCompound(s);
             if (!reveal.test(last)) return false;
