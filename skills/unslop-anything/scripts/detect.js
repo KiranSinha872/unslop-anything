@@ -6437,7 +6437,7 @@ const rules = [
         // A no-script override keeps the same selector visible without JavaScript (#1032).
         const noScript = rules.filter((r) => r.conditions.length === 1 && /^@media\s*\(\s*scripting\s*:\s*none\s*\)$/.test(r.conditions[0]));
         const requiresScripting = (c) => /^@media\s+/i.test(c.trim())
-          && splitCssValue(c.trim().replace(/^@media\s+/i, ""), ",").every((b) => !/\bor\b/i.test(b) && /\(\s*scripting\s*:\s*enabled\s*\)/i.test(b));
+          && splitCssValue(c.trim().replace(/^@media\s+/i, ""), ",").every((b) => !/\b(?:or|not)\b/i.test(b) && /\(\s*scripting\s*:\s*enabled\s*\)/i.test(b));
         for (const r of rules) {
           const hide = hides.exec(r.body);
           if (!hide || /(?:^|[;\s])animation(?:-name)?\s*:/.test(r.body)) continue;

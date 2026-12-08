@@ -109,6 +109,7 @@ test("hidden-at-rest respects scripting media guards (issue #1032)", () => {
     assert.deepStrictEqual(check(`@media (scripting: enabled) {\n${reveal}}`), []);
     assert.deepStrictEqual(check(`@media (scripting: enabled) and (min-width: 600px) {\n${reveal}}`), []);
     assert.deepStrictEqual(check(`@media (scripting: enabled), (min-width: 600px) {\n${reveal}}`), [2]);
+    assert.deepStrictEqual(check(`@media not (scripting: enabled) {\n${reveal}}`), [2]);
     assert.deepStrictEqual(check(`${reveal}@media (scripting: none) { .reveal { ${show} } }`), []);
     assert.deepStrictEqual(check(`${reveal}@media (scripting: none) { .other { ${show} } }`), [1]);
     assert.deepStrictEqual(check(`@media (prefers-reduced-motion: no-preference) {\n${reveal}}`), [2]);
