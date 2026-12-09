@@ -29,6 +29,13 @@ test("hover-no-focus flags a control styled on hover in a file with no focus sty
   assert.deepStrictEqual(linesFor("hover-no-focus", 'const css = ".btn:hover { color: red }";\n', "a.tsx"), []);
 });
 
+test("hover-no-focus reads tab as a whole word in a class name (issue #1029)", () => {
+  const hover = (sel) => linesFor("hover-no-focus", `${sel}:hover { color: #222; }
+`, "a.css");
+  for (const sel of [".table-row", ".data-table tr", ".stable-list li", ".tablet", ".dataTable"]) assert.deepStrictEqual(hover(sel), [], sel);
+  for (const sel of [".tab", ".tabs", ".tab-item", ".tabs__trigger", ".nav-tab", ".tabTrigger", ".settingsTab", ".tablist", ".TABTrigger", ".TABOn", ".TABs",'[role="menuItem" i]']) assert.deepStrictEqual(hover(sel), [1], sel);
+});
+
 test("accent-word reads an underlined word in a heading", () => {
   const rulesFor = (src) => scanSource(src, "Hero.tsx", { kind: "web" }).map((f) => f.rule);
   assert.deepStrictEqual(rulesFor("<h1>Our <u>fast</u> platform</h1>\n"), ["accent-word"]);
@@ -48,6 +55,37 @@ test("accent-word flags one colored, italic or highlighted phrase inside a headi
   assert.deepStrictEqual(linesFor("accent-word", '<h1>Favorites <i class="fa fa-star"></i></h1>\n', "a.html"), []);
   assert.deepStrictEqual(linesFor("accent-word", '<h1>Total <span class="tabular-nums">$9</span></h1>\n', "a.html"), []);
   assert.deepStrictEqual(linesFor("accent-word", '<h4>Ship <span class="text-indigo-600">faster</span></h4>\n', "a.html"), []);
+});
+
+test("accent-word reads a Tailwind arbitrary color that is not hex (issue #1028)", () => {
+  const heading = (cls) => `<h1>Ship <span className="${cls}">faster</span> today</h1>\n`;
+  for (const cls of [
+    "text-[#6366f1]",
+    "text-[hsl(var(--primary))]",
+    "text-[hsla(240,5%,10%,0.8)]",
+    "text-[rgb(99,102,241)]",
+    "text-[rgba(99,102,241,0.9)]",
+    "text-[oklch(0.62_0.19_275)]",
+    "text-[color-mix(in_oklch,var(--brand),white)]",
+    "text-[color:var(--brand)]",
+    "text-[var(--brand)]",
+    "text-(--color-brand)",
+    "text-(color:--brand)",
+    "md:text-[hsl(var(--primary))]",
+    "font-bold text-[rgb(99,102,241)]/80",
+  ]) {
+    assert.deepStrictEqual(linesFor("accent-word", heading(cls), "Hero.tsx"), [1], cls);
+  }
+  // Sizes and other non-color values set nothing apart.
+  for (const cls of [
+    "text-[2rem]",
+    "text-[clamp(2rem,5vw,4rem)]",
+    "text-[length:var(--size)]",
+    "text-(length:--size)",
+    "text-[calc(1rem+2px)]",
+  ]) {
+    assert.deepStrictEqual(linesFor("accent-word", heading(cls), "Hero.tsx"), [], cls);
+  }
 });
 
 test("template-punctuation flags meta joined by middle dots and arrows glued to a label", () => {
@@ -76,6 +114,125 @@ test("placeholder-content reads literal v0 image sources but leaves fallbacks al
   assert.ok(!flagged('<img data-src="/placeholder.svg" src="/cover.jpg" />'));
 });
 
+test("template-punctuation reads an arrow in its own span at the end of a label (issue #1027)", () => {
+  const flagged = [
+    ['<a href="/docs">Read the docs <span aria-hidden="true">→</span></a>\n', "a.html", 1],
+    ['<a href="#" className="text-sm font-semibold">Learn more <span aria-hidden="true">&rarr;</span></a>\n', "Hero.tsx", 1],
+    ['<button type="button">Continue <span aria-hidden="true">→</span></button>\n', "a.html", 1],
+    ['<a href="/docs">Read the docs <span>»</span></a>\n', "a.html", 1],
+    ['<a href="/docs">Open the app<span class="ml-1">↗</span></a>\n', "a.html", 1],
+    ['<Link href="/pricing">See pricing <span aria-hidden="true">→</span></Link>\n', "Hero.tsx", 1],
+    ['<NuxtLink to="/pricing">See pricing <span aria-hidden="true">&rarr;</span></NuxtLink>\n', "Hero.vue", 1],
+    ['<RouterLink to="/pricing">See pricing <span aria-hidden="true">→</span></RouterLink>\n', "Hero.vue", 1],
+    ['<Button onClick={go}>\n  Get started\n  <span aria-hidden="true">→</span>\n</Button>\n', "Hero.tsx", 2],
+    // The label in its own element, or with markup inside it.
+    ['<a href="/docs"><span>Read docs</span><span aria-hidden="true">→</span></a>\n', "a.html", 1],
+    ['<a href="/docs">Read <strong>the docs</strong> <span aria-hidden="true">→</span></a>\n', "a.html", 1],
+    // A long opening tag, and visible text next to or named like hidden text.
+    [`<a href="/docs" class="${"px-4 ".repeat(100)}">Read docs <span aria-hidden="true">→</span></a>\n`, "a.html", 1],
+    ['<a href="/docs"><span class="not-sr-only">Read docs</span><span aria-hidden="true">→</span></a>\n', "a.html", 1],
+    ['<a href="/docs"><span data-note="sr-only">Read docs</span><span aria-hidden="true">→</span></a>\n', "a.html", 1],
+    ['<a href="/docs">Docs<span class="sr-only"> for the API</span> <span aria-hidden="true">→</span></a>\n', "a.html", 1],
+    // A class-like string in another attribute's value is not the element's class.
+    ['<a href="/docs"><span title="Example class=\'sr-only\'">Read docs</span><span aria-hidden="true">→</span></a>\n', "a.html", 1],
+    // A ">" inside the arrow span's own attributes does not end its opening tag.
+    ['<a href="/docs">Read docs <span onClick={() => go()}>→</span></a>\n', "Hero.tsx", 1],
+    ['<a href="/docs">Read docs <span title="a > b">→</span></a>\n', "a.html", 1],
+    ['<Link href="/docs">Read docs{" "}<span aria-hidden="true">→</span></Link>\n', "Hero.tsx", 1],
+    // Character references count by the character they stand for.
+    ['<a href="/cafe">&Eacute;&#233; <span aria-hidden="true">→</span></a>\n', "a.html", 1],
+    ['<a href="/greek">&alpha;&beta; <span aria-hidden="true">→</span></a>\n', "a.html", 1],
+    ['<a href="/ru">&Pcy;&ocy; <span aria-hidden="true">→</span></a>\n', "a.html", 1],
+    ['<a href="/pl">&Lstrok;&oacute;d&zdot; <span aria-hidden="true">→</span></a>\n', "a.html", 1],
+    // A closing tag inside an attribute value or an expression does not close the link.
+    ['<a href="/docs"><span title="</a>">Read docs</span><span aria-hidden="true">→</span></a>\n', "a.html", 1],
+    ['<a href="/docs">{"</a>"}Read docs <span aria-hidden="true">→</span></a>\n', "Hero.tsx", 1],
+    // Strings in an expression, a comparison before the link, and JSX in an attribute
+    // expression or a child expression are read as code, not as tags.
+    ['<a href="/docs">Read {"</a>" + suffix}<span aria-hidden="true">→</span></a>\n', "Hero.tsx", 1],
+    ["export default function C() {\n  const small = count<limit;\n  return <a href=\"/docs\">Docs <span aria-hidden=\"true\">→</span></a>;\n}\n", "Hero.tsx", 3],
+    ['<Wrapper content={<a href="/docs">Docs <span aria-hidden="true">→</span></a>} />\n', "Hero.tsx", 1],
+    ["const C = () => (\n  <div>{open && <a href=\"/docs\">Don't wait <span aria-hidden=\"true\">→</span></a>}</div>\n);\n", "Hero.tsx", 2],
+    ["const ids: Array<string> = [];\nconst f = <T,>(x: T) => x;\nexport const C = () => <Link href=\"/x\">See pricing <span aria-hidden=\"true\">→</span></Link>;\n", "Hero.tsx", 3],
+    ['<script>if (a<b && c>d) go();</script>\n<a href="/docs">Read docs <span aria-hidden="true">→</span></a>\n', "a.html", 2],
+    ['<template>\n  <a href="/docs">{{ label }} docs <span aria-hidden="true">→</span></a>\n</template>\n<script setup>\nconst ok = n<max;\n</script>\n', "Hero.vue", 2],
+  ];
+  for (const [src, file, line] of flagged) {
+    assert.deepStrictEqual(linesFor("template-punctuation", src, file), [line], src);
+  }
+  const quiet = [
+    // An icon-only link has no label to glue the arrow to.
+    '<a href="/next" aria-label="Next page"><span aria-hidden="true">→</span></a>\n',
+    '<a href="/next" aria-label="Next page">\n  <span aria-hidden="true">→</span>\n</a>\n',
+    // Text only a screen reader gets is not a visible label either.
+    '<a href="/next"><span class="sr-only">Next page</span><span aria-hidden="true">→</span></a>\n',
+    '<a href="/next"><span className="sr-only">Next <b>page</b></span><span aria-hidden="true">→</span></a>\n',
+    '<a href="/next"><span class=sr-only>Next page</span><span aria-hidden="true">→</span></a>\n',
+    // Label text of an earlier link on the same line belongs to that link.
+    '<a href="/docs">Docs</a> <a href="/next" aria-label="Next page"><span aria-hidden="true">→</span></a>\n',
+    '<p>Next <a href="/next" aria-label="Next page"><span aria-hidden="true">→</span></a></p>\n',
+    // A span holding more than the arrow, or an arrow in the middle of a sentence.
+    '<a href="/docs">Docs <span class="badge">New</span></a>\n',
+    "<p>Lisbon <span>→</span> Porto in three hours</p>\n",
+    // Only whitespace, written as a character reference, before the arrow.
+    '<a href="/next">&nbsp;<span aria-hidden="true">→</span></a>\n',
+    '<a href="/next">&#x20;<span aria-hidden="true">→</span></a>\n',
+    '<a href="/next">&#160;<span aria-hidden="true">→</span></a>\n',
+    '<a href="/next">&ensp;&thinsp;&ZeroWidthSpace;<span aria-hidden="true">→</span></a>\n',
+    '<a href="/next">&raquo;&mdash;<span aria-hidden="true">→</span></a>\n',
+    // A stray closing tag does not borrow the label of a link that already closed.
+    '<a href="/docs">Docs</a>\n<span aria-hidden="true">→</span></a>\n',
+    // Markup inside an attribute value or a string child is not the opening tag.
+    '<a href="/next" title="<a>Next page"><span aria-hidden="true">→</span></a>\n',
+    '<a href="/next" aria-label="Next page">{"<a>Next"}<span aria-hidden="true">→</span></a>\n',
+  ];
+  for (const src of quiet) {
+    assert.deepStrictEqual(linesFor("template-punctuation", src, "a.html"), [], src);
+  }
+  // A closing tag with no opener of its own does not borrow an earlier link's label.
+  const stray = '<a href="/docs">Docs <span aria-hidden="true">→</span></a>\n<span aria-hidden="true">→</span></a>\n';
+  assert.deepStrictEqual(linesFor("template-punctuation", stray, "a.html"), [1]);
+  // In code, tags inside a string or a comment are not markup.
+  for (const src of [
+    "const html = '<a href=\"/docs\">Docs <span>→</span></a>';\n",
+    "// <a href=\"/docs\">Docs <span>→</span></a>\n",
+    "/* <a href=\"/docs\">Docs <span>→</span></a> */\n",
+    // A generic arrow function's type parameters are not a tag.
+    "const id = <T extends unknown>(x: T) => x;\nconst html = '<a href=\"/docs\">Docs <span>→</span></a>';\n",
+    // A property named default before "<" is a comparison, not export default.
+    "const small = obj.default<a && b>0;\nconst html = '<a href=\"/docs\">Docs <span>→</span></a>';\n",
+  ]) {
+    assert.deepStrictEqual(linesFor("template-punctuation", src, "Hero.tsx"), [], src);
+  }
+  // A .ts file holds no JSX: a type assertion or a generic is not a tag either.
+  for (const src of [
+    "const id = <T>(x: T) => x;\nconst html = '<a href=\"/docs\">Docs <span>→</span></a>';\n",
+    "const v = <HTMLElement>el;\nconst html = '<a href=\"/docs\">Docs <span>→</span></a>';\n",
+  ]) {
+    assert.deepStrictEqual(linesFor("template-punctuation", src, "util.ts"), [], src);
+  }
+  // An SVG title or description names the icon; it is not shown as a label.
+  assert.deepStrictEqual(linesFor("template-punctuation", '<a href="/next"><svg><title>Next</title><desc>Next page</desc></svg><span aria-hidden="true">→</span></a>\n', "a.html"), []);
+  // A brace that never closes in a template does not cost the links after it.
+  const unit = '<div><p>Some text {not closed</p><a href="/docs">Learn more <span aria-hidden="true">→</span></a></div>\n';
+  assert.strictEqual(linesFor("template-punctuation", unit.repeat(2000), "a.html").length, 2000);
+  // Template block tags such as {/if} or {{/each}} end where their brace closes.
+  const S = '<span aria-hidden="true">&rarr;</span>';
+  for (const [src, file, lines] of [
+    [`{#if a}\n<p>x</p>\n{/if}\n<a href="/">Read more ${S}</a>\n`, "a.svelte", [4]],
+    [`{#await p}\n<p>..</p>\n{:then v}\n<p>{v}</p>\n{/await}\n<a href="/">Read more ${S}</a>\n`, "a.svelte", [6]],
+    [`{#if a}<b>x</b>{/if}<a href="/x">Learn more ${S}</a>\n`, "a.svelte", [1]],
+    [`{{#each xs}}\n<a href="{{url}}">Read more ${S}</a>\n{{/each}}\n<a href="/">Docs ${S}</a>\n`, "a.hbs", [2, 4]],
+    // An Astro expression holds markup; JSX after export default is an element; a link
+    // in an attribute expression does not close the link around it.
+    [`{true && <a href="/docs">Docs ${S}</a>}\n`, "Hero.astro", [1]],
+    [`export default <a href="/docs">Docs ${S}</a>;\n`, "Hero.tsx", [1]],
+    [`const C = () => <a href="/docs">Docs <Wrapper content={<a href="/other">Other</a>} />${S}</a>;\n`, "Hero.tsx", [1]],
+  ]) {
+    assert.deepStrictEqual(linesFor("template-punctuation", src, file), lines, src);
+  }
+});
+
 test("placeholder-content reads the random avatar services", () => {
   const rulesFor = (src) => scanSource(src, "Team.tsx", { kind: "web" }).map((f) => f.rule);
   assert.deepStrictEqual(rulesFor('<img src="https://avatar.iran.liara.run/public" alt="" />\n'), ["placeholder-content"]);
@@ -88,6 +245,12 @@ test("placeholder-content reads the random avatar services", () => {
   assert.deepStrictEqual(rulesFor('<img src="https://source.unsplash.com/600x400" alt="" />\n'), ["placeholder-content"]);
   assert.deepStrictEqual(rulesFor('<img src="https://placecage.com/600/400" alt="" />\n'), ["placeholder-content"]);
   assert.deepStrictEqual(rulesFor('<img src="https://stevensegallery.com/600/400" alt="" />\n'), ["placeholder-content"]);
+  assert.deepStrictEqual(rulesFor('<img src="https://lorem.space/600/400" alt="" />\n'), ["placeholder-content"]);
+  assert.deepStrictEqual(rulesFor('<img src="https://placebeard.it/600/400" alt="" />\n'), ["placeholder-content"]);
+  assert.deepStrictEqual(rulesFor('<img src="https://placebear.com/600/400" alt="" />\n'), ["placeholder-content"]);
+  assert.deepStrictEqual(rulesFor('<img src="https://baconmockup.com/600/400" alt="" />\n'), ["placeholder-content"]);
+  assert.deepStrictEqual(rulesFor('<img src="https://place.dog/600/400" alt="" />\n'), ["placeholder-content"]);
+  assert.deepStrictEqual(rulesFor('<img src="https://placedog.net/600/400" alt="" />\n'), ["placeholder-content"]);
   assert.deepStrictEqual(rulesFor('<img src="https://generated.photos/face/1" alt="" />\n'), ["placeholder-content"]);
   assert.deepStrictEqual(rulesFor('<img src="https://fakestoreapi.com/img/1.jpg" alt="" />\n'), ["placeholder-content"]);
   // A real photo stays quiet.
@@ -107,6 +270,25 @@ test("placeholder-content flags stock faces, placeholder images and placeholder 
   assert.deepStrictEqual(linesFor("placeholder-content", "<p>Revenue $123,4567</p>\n", "a.html"), []);
 });
 
+test("placeholder-content leaves Vue and Angular bound input placeholders alone (issue #1030)", () => {
+  const rule = "placeholder-content";
+  const vue = "SignupForm.vue";
+  const angular = "signup.component.html";
+  for (const attr of [":placeholder", "v-bind:placeholder"]) {
+    assert.deepStrictEqual(linesFor(rule, `<template>\n  <input ${attr}="'John Doe'" aria-label="Name" />\n</template>\n`, vue), []);
+    assert.deepStrictEqual(linesFor(rule, `<input ${attr}='"Jane Doe"' aria-label="Name" />\n`, vue), []);
+  }
+  for (const attr of ["[placeholder]", "[attr.placeholder]"]) {
+    assert.deepStrictEqual(linesFor(rule, `<input ${attr}="'Jane Doe'" aria-label="Name" />\n`, angular), []);
+    assert.deepStrictEqual(linesFor(rule, `<input ${attr}='"John Doe"' aria-label="Name" />\n`, angular), []);
+  }
+  assert.deepStrictEqual(linesFor(rule, "<template>\n  <p>Signed in as John Doe</p>\n</template>\n", vue), [2]);
+  assert.deepStrictEqual(linesFor(rule, "<p>Signed in as Jane Doe</p>\n", angular), [1]);
+  // A hint and visible content on the same line must be treated separately.
+  assert.deepStrictEqual(linesFor(rule, `<input :placeholder="'John Doe'" aria-label="Name" /><p>John Doe</p>\n`, vue), [1]);
+  assert.deepStrictEqual(linesFor(rule, `<input [placeholder]="'Jane Doe'" aria-label="Name" /><p>Jane Doe</p>\n`, angular), [1]);
+});
+
 test("hidden-at-rest reads AOS's two-class pair", () => {
   const rulesFor = (src) => scanSource(src, "a.css", { kind: "web" }).map((f) => f.rule);
   assert.deepStrictEqual(rulesFor(".aos-init { opacity: 0; }\n.aos-animate { opacity: 1; }\n"), ["hidden-at-rest"]);
@@ -115,6 +297,27 @@ test("hidden-at-rest reads AOS's two-class pair", () => {
   // GSAP's data attribute and class spellings are the same pair.
   assert.deepStrictEqual(rulesFor("[data-gsap] { opacity: 0; }\n[data-gsap].gsap-in { opacity: 1; }\n"), ["hidden-at-rest"]);
   assert.deepStrictEqual(rulesFor(".gsap-fade { opacity: 0; }\n.gsap-fade.is-in { opacity: 1; }\n"), ["hidden-at-rest"]);
+});
+
+test("hidden-at-rest respects scripting media guards (issue #1032)", () => {
+  for (const [hide, show] of [["opacity: 0", "opacity: 1"], ["visibility: hidden", "visibility: visible"]]) {
+    const reveal = `.reveal { ${hide} }\n.reveal.is-visible { ${show} }\n`;
+    const check = (css) => linesFor("hidden-at-rest", css, "a.css");
+    assert.deepStrictEqual(check(`@media (scripting: enabled) {\n${reveal}}`), []);
+    assert.deepStrictEqual(check(`@media (scripting: enabled) and (min-width: 600px) {\n${reveal}}`), []);
+    assert.deepStrictEqual(check(`@media (scripting: enabled), (min-width: 600px) {\n${reveal}}`), [2]);
+    assert.deepStrictEqual(check(`@media not (scripting: enabled) {\n${reveal}}`), [2]);
+    assert.deepStrictEqual(check(`${reveal}@media (scripting: none) { .reveal { ${show} } }`), []);
+    assert.deepStrictEqual(check(`${reveal}@media (scripting: none) { .other { ${show} } }`), [1]);
+    assert.deepStrictEqual(check(`@media (prefers-reduced-motion: no-preference) {\n${reveal}}`), [2]);
+    assert.deepStrictEqual(check(reveal), [1]);
+  }
+  const both = ".reveal { opacity: 0; visibility: hidden; }\n.reveal.is-visible { opacity: 1; visibility: visible; }\n";
+  assert.deepStrictEqual(linesFor("hidden-at-rest", `${both}@media (scripting: none) { .reveal { opacity: 1; } }`, "a.css"), [1]);
+  assert.deepStrictEqual(linesFor("hidden-at-rest", `${both}@media (scripting: none) { .reveal { opacity: 1; visibility: visible; } }`, "a.css"), []);
+  const imp = ".reveal { opacity: 0 !important; }\n.reveal.is-visible { opacity: 1 !important; }\n";
+  assert.deepStrictEqual(linesFor("hidden-at-rest", `${imp}@media (scripting: none) { .reveal { opacity: 1; } }`, "a.css"), [1]);
+  assert.deepStrictEqual(linesFor("hidden-at-rest", `${imp}@media (scripting: none) { .reveal { opacity: 1 !important; } }`, "a.css"), []);
 });
 
 test("hidden-at-rest flags a reveal class that only a script makes visible", () => {
@@ -159,6 +362,9 @@ test("rtl-physical flags left and right sides on a right-to-left screen", () => 
   assert.deepStrictEqual(linesFor("rtl-physical", '<p className="text-left">مرحبا بكم</p>\n', "a.tsx"), [1]);
   // The physical offsets are the same tell (issue reported from 3.5.0).
   assert.deepStrictEqual(linesFor("rtl-physical", '<html dir="rtl">\n<div class="left-0 right-0">x</div>\n', "a.html"), [2]);
+  // A responsive or state variant does not make the physical side right to left (issue #1034).
+  assert.deepStrictEqual(linesFor("rtl-physical", '<html dir="rtl">\n<div class="md:ml-4 lg:text-left hover:border-l-4">x</div>\n', "a.html"), [2]);
+  assert.deepStrictEqual(linesFor("rtl-physical", '<html dir="rtl">\n<div class="inset-0 p-4 text-center">x</div>\n', "a.html"), []);
   assert.deepStrictEqual(linesFor("rtl-physical", '<html dir="rtl">\n<div class="inset-0">x</div>\n', "a.html"), []);
   assert.deepStrictEqual(linesFor("rtl-physical", '<html dir="rtl">\n<div class="-left-0">x</div>\n', "a.html"), [2]);
   assert.deepStrictEqual(linesFor("rtl-physical", '<html dir="rtl"><style>\n.card { margin-left: 8px }\n</style>\n', "a.html"), [2]);
@@ -166,4 +372,24 @@ test("rtl-physical flags left and right sides on a right-to-left screen", () => 
   assert.deepStrictEqual(linesFor("rtl-physical", '<html dir="rtl">\n<div class="ml-4 rtl:mr-4 rtl:ml-0">x</div>\n', "a.html"), []);
   assert.deepStrictEqual(linesFor("rtl-physical", '<html dir="ltr">\n<div class="ml-4">x</div>\n', "a.html"), []);
   assert.deepStrictEqual(linesFor("rtl-physical", '<html dir="rtl">\n<div class="ms-4 pe-2 text-start">x</div>\n', "a.html"), []);
+});
+
+test("rtl-physical flags left, right and the corner radii in CSS on a right-to-left screen (issue #1033)", () => {
+  const rtl = (css) => linesFor("rtl-physical", `<html dir="rtl">\n<style>\n${css}\n</style>\n`, "index.html");
+  assert.deepStrictEqual(rtl(".close { position: absolute; left: 0; }"), [3]);
+  assert.deepStrictEqual(rtl(".badge { position: absolute; right: 8px; }"), [3]);
+  assert.deepStrictEqual(rtl(".card { border-top-left-radius: 8px; }"), [3]);
+  assert.deepStrictEqual(rtl(".card { border-top-right-radius: 8px; }"), [3]);
+  assert.deepStrictEqual(rtl(".card { border-bottom-left-radius: 8px; }"), [3]);
+  assert.deepStrictEqual(rtl(".card { border-bottom-right-radius: 8px; }"), [3]);
+  // The logical forms are what the guide asks for.
+  assert.deepStrictEqual(rtl(".close { inset-inline-start: 0; inset-inline-end: 0; }"), []);
+  assert.deepStrictEqual(rtl(".overlay { inset: 0; }"), []);
+  assert.deepStrictEqual(rtl(".card { border-start-start-radius: 8px; }"), []);
+  // A value of left is not a side being set.
+  assert.deepStrictEqual(rtl(".drawer { transition-property: left; }"), []);
+  // Only right-to-left pages, and not ones that already carry rtl overrides.
+  assert.deepStrictEqual(linesFor("rtl-physical", '<html dir="ltr">\n<style>\n.close { left: 0; }\n</style>\n', "index.html"), []);
+  assert.deepStrictEqual(linesFor("rtl-physical", '<html dir="rtl">\n<style>\n.close { left: 0; }\n[dir="rtl"] .close { left: auto; right: 0; }\n</style>\n', "index.html"), []);
+  assert.deepStrictEqual(linesFor("rtl-physical", '<html dir="rtl">\n<style>\n.close { left: 0; }\n.close:dir(rtl) { right: 0; }\n</style>\n', "index.html"), []);
 });

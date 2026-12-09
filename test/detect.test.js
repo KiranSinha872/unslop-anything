@@ -3195,6 +3195,16 @@ test("img-no-alt decodes markup before reading Vue and Angular ARIA bindings (is
   assert.deepStrictEqual(rulesFor('[attr.aria-hidden]="&quot;tr&bsol;x75e&quot;"', "a.component.html"), ["img-no-alt"]);
 });
 
+test("clickable-div reads a clickable MUI Avatar", () => {
+  const rulesFor = (src) => scanSource(src, "Team.tsx", { kind: "web" }).map((f) => f.rule);
+  assert.deepStrictEqual(rulesFor("<Avatar onClick={open}>AD</Avatar>\n"), ["clickable-div"]);
+  assert.deepStrictEqual(rulesFor("<Avatar>AD</Avatar>\n"), []);
+  assert.deepStrictEqual(rulesFor('<Chip onClick={open} label="Tag" />\n'), ["clickable-div"]);
+  assert.deepStrictEqual(rulesFor('<Chip label="Tag" />\n'), []);
+  // ListItemButton, MenuItem and Tab are real controls, not a div with a handler.
+  assert.deepStrictEqual(rulesFor("<ListItemButton onClick={go}>x</ListItemButton>\n"), []);
+});
+
 test("clickable-div reads a dotted sub-component with a handler", () => {
   const rulesFor = (src) => scanSource(src, "List.tsx", { kind: "web" }).map((f) => f.rule);
   assert.deepStrictEqual(rulesFor("<List.Item onClick={() => open(id)}>Open</List.Item>\n"), ["clickable-div"]);
@@ -8613,7 +8623,26 @@ test("status-dot reads antd's Badge status dot", () => {
   assert.deepStrictEqual(rulesFor('<Box boxSize={10} borderRadius="full" bg="green.500" />\n'), []);
   // antd's own stylesheet spells the dot as a class.
   assert.deepStrictEqual(rulesFor('<span className="ant-badge-status-dot ant-badge-status-success" />\n'), ["status-dot"]);
+  // PrimeVue spells the same dot as .p-badge-dot.
+  assert.deepStrictEqual(rulesFor('<span className="p-badge-dot" />\n'), ["status-dot"]);
+  // Element Plus draws the same dot as .el-badge__content.
+  assert.deepStrictEqual(rulesFor('<span className="el-badge__content" />\n'), ["status-dot"]);
+  // Quasar's <q-badge dot /> is the dot with no text on it.
+  assert.deepStrictEqual(rulesFor('<q-badge dot color="green" />\n'), ["status-dot"]);
+  assert.deepStrictEqual(rulesFor("<q-badge>3</q-badge>\n"), []);
+  // Vuetify spells it <v-badge dot />.
+  assert.deepStrictEqual(rulesFor('<v-badge dot color="green" />\n'), ["status-dot"]);
+  assert.deepStrictEqual(rulesFor('<v-badge content="3" />\n'), []);
+  // Mantine spells it <Indicator dot />.
+  assert.deepStrictEqual(rulesFor('<Indicator dot color="green" />\n'), ["status-dot"]);
+  assert.deepStrictEqual(rulesFor('<Indicator label="3" />\n'), []);
+  // Chakra's string spellings of the same dot.
+  assert.deepStrictEqual(rulesFor('<Circle size="8px" bg="green.500" />\n'), ["status-dot"]);
+  assert.deepStrictEqual(rulesFor('<Box w="8px" h="8px" borderRadius="full" bg="green.500" />\n'), ["status-dot"]);
+  assert.deepStrictEqual(rulesFor('<Box w="48px" bg="green.500" />\n'), []);
+  assert.deepStrictEqual(rulesFor('<Circle size="8px" />\n'), []);
   assert.deepStrictEqual(rulesFor('<span className="status-dot" />\n'), []);
+  assert.deepStrictEqual(rulesFor('<span className="p-badge" />\n'), []);
 });
 
 test("status-dot catches plain CSS dots in stylesheets and style blocks", () => {
@@ -10352,6 +10381,10 @@ test("fixed-text-size reads Density with the upper-case float suffix (issue #980
   assert.deepStrictEqual(rulesFor("CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {}\n"), ["fixed-text-size"]);
   // Any other scale still lets text grow.
   assert.deepStrictEqual(rulesFor("CompositionLocalProvider(LocalDensity provides Density(1f, 1.3F)) {}\n"), []);
+  assert.deepStrictEqual(rulesFor("val d = Density(2f, fontScale = 1F)\n"), ["fixed-text-size"]);
+  assert.deepStrictEqual(rulesFor("val d = Density(2f, fontScale = 1.0F)\n"), ["fixed-text-size"]);
+  assert.deepStrictEqual(rulesFor("val d = Density(2f, fontScale = 1.2F)\n"), []);
+  assert.deepStrictEqual(rulesFor("@Preview(fontScale = 1F)\n@Composable\nfun P() {}\n"), []);
 });
 
 test("fixed-text-size reads a positional Density(..., 1f) fontScale (issue #750)", () => {
@@ -10694,6 +10727,22 @@ test("welcome-back flags a name printed by an ERB or EJS output tag", () => {
   assert.deepStrictEqual(lines("<p>Hello, <%- if admin %><% end %></p>\n", "a.html.erb"), []);
   // A control tag prints nothing, and prose after the tag is not a greeting.
   assert.deepStrictEqual(lines("<p>Hello, <% if admin %>x<% end %></p>\n<p>Hello, <%= name %> and team are listed below.</p>\n", "a.html.erb"), []);
+});
+
+test("Android tools: preview text stays quiet for every text rule (issue #1041)", () => {
+  const rulesFor = (src) => scanSource(src, "fragment_profile.xml", { kind: "mobile" }).map((f) => f.rule);
+  const layout = [
+    '<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"',
+    '    xmlns:tools="http://schemas.android.com/tools">',
+    '    <TextView android:text="@string/welcome_back" tools:text="Welcome back, John Doe" />',
+    '    <ImageView android:src="@drawable/ic_real" tools:src="@drawable/ic_sparkles" />',
+    "</LinearLayout>",
+  ].join("\n");
+  assert.deepStrictEqual(rulesFor(layout + "\n"), []);
+  // A tools-only value is preview text too.
+  assert.deepStrictEqual(rulesFor('<TextView xmlns:android="http://schemas.android.com/apk/res/android" tools:text="Welcome back" />\n'), []);
+  // The same values in android: are the real UI and still report.
+  assert.deepStrictEqual(rulesFor('<TextView xmlns:android="http://schemas.android.com/apk/res/android" android:text="Welcome back, John Doe" />\n'), ["welcome-back", "placeholder-content"]);
 });
 
 test("invented-stat reads android:text in Android layout XML, not preview text or strings (issue #586)", () => {
@@ -11489,6 +11538,18 @@ test("back-gesture catches a Flutter PopScope(canPop: false) with no pop callbac
   same(lines("PopScope<void Function()>(canPop: false, child: CheckoutForm())\n"), [1]);
   same(lines("final example = 'PopScope(canPop: false, child: CheckoutForm())';\n"), []);
   same(lines('final example = "PopScope(canPop: false, child: CheckoutForm())";\n'), []);
+});
+
+test("back-gesture treats an empty PopScope callback body as no callback (issue #1040)", () => {
+  const same = (got, want) => assert.ok(JSON.stringify(got) === JSON.stringify(want), `+ ${JSON.stringify(got)}\n- ${JSON.stringify(want)}`);
+  const lines = (src) => scanSource(src, "lib/checkout_page.dart", { kind: "mobile" })
+    .filter((f) => f.rule === "back-gesture").map((f) => f.line);
+  // (didPop, result) {} does nothing on Back, so the screen blocks the gesture.
+  same(lines("PopScope(\n  canPop: false,\n  onPopInvokedWithResult: (didPop, result) {},\n  child: CheckoutForm(),\n)\n"), [1]);
+  same(lines("PopScope(\n  canPop: false,\n  onPopInvoked: () {},\n  child: CheckoutForm(),\n)\n"), [1]);
+  same(lines("PopScope(\n  canPop: false,\n  onPopInvoked: (_) {},\n  child: CheckoutForm(),\n)\n"), [1]);
+  // A body that does something still quiets it.
+  same(lines("PopScope(\n  canPop: false,\n  onPopInvokedWithResult: (didPop, result) { log(didPop); },\n  child: CheckoutForm(),\n)\n"), []);
 });
 
 test("an .xml file that declares the android namespace is scanned whatever its root (issue #752)", () => {

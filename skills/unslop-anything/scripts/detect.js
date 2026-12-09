@@ -71,7 +71,10 @@ const SKIP_DIRS = new Set([
 // Cypress names its component tests *.cy.tsx, so `cy` counts as a separator-delimited test marker (issue #853).
 const TEST_FILE = /[./_-](test|tests|spec|stories|story|preview|previews|fixture|fixtures|mock|mocks)\.[a-z]+$|\.cy\.[a-z]+$|_test\.dart$|PreviewParameterProvider\.kt$/i;
 const TEST_FILE_NATIVE = /(?:Tests?|Previews)\.(?:swift|kt)$/;
-const TEST_DIR = /^(?:__tests__|__mocks__|__fixtures__|test|tests|testing|fixtures|mocks|androidTest|testDebug|UITests|e2e)$/;
+// A Swift package keeps its tests in Tests/ next to Sources/, and Xcode names the targets after
+// the app (MyAppTests/, MyAppUITests/), so a capitalised *Test(s) or *UITests folder is a test
+// folder too (issue #1038). Case matters: a Contest/ folder is not.
+const TEST_DIR = /^(?:__tests__|__mocks__|__fixtures__|test|tests|testing|fixtures|mocks|androidTest|testDebug|UITests|e2e|[A-Za-z]*Tests?|[A-Za-z]*UITests)$/;
 
 const SEVERITY_RANK = { critical: 0, noticeable: 1, minor: 2 };
 
@@ -657,6 +660,279 @@ function tagEnd(text, from, onExpression) {
   return end === -1 ? text.indexOf(">", from) : end;
 }
 
+const HIDDEN_CLASS = /(?:^|\s)(?:sr-only|visually-hidden|visuallyhidden)(?=\s|$)/;
+const VOID_TAG = /^(?:area|base|br|col|embed|hr|img|input|link|meta|source|track|wbr)$/i;
+const CHARACTER_REFERENCE = /&(?:#(\d{1,7})|#[xX]([\da-fA-F]{1,6})|([A-Za-z][A-Za-z\d]*));/y;
+// Named references that stand for a letter: Latin with a diacritic (&eacute;, &Lstrok;),
+// ligatures, Greek (&alpha;), Cyrillic (&Pcy;) and the math alphabets (&Afr;, &Bopf;).
+// Whitespace and symbol references (&nbsp;, &thinsp;, &mdash;, &raquo;) are not letters.
+const LETTER_REFERENCE = new RegExp(
+  `^(?:${[
+    "[A-Za-z](?:acute|grave|circ|uml|tilde|ring|cedil|slash|caron|macr|breve|ogon|dblac|strok)",
+    "[CcEeGgIiZz]dot|[Ll]midot|[A-Za-z]{2}lig|szlig|eth|ETH|thorn|THORN|ENG|eng|kgreen|imath|jmath|inodot|napos|ell",
+    "[Aa]lpha|[Bb]eta|[Gg]amma|[Dd]elta|[Ee]psilon|[Zz]eta|[Ee]ta|[Tt]heta|[Ii]ota|[Kk]appa|[Ll]ambda|[Mm]u|[Nn]u|[Xx]i",
+    "[Oo]micron|[Pp]i|[Rr]ho|[Ss]igma|sigmaf|[Tt]au|[Uu]psilon|[Pp]hi|[Cc]hi|[Pp]si|[Oo]mega|[Gg]ammad|digamma",
+    "thetasym|thetav|vartheta|upsih|piv|varpi|epsiv|varepsilon|straightepsilon|kappav|varkappa|phiv|varphi|straightphi|rhov|varrho|sigmav|varsigma",
+    "[A-Za-z]{1,4}cy",
+    "[A-Za-z](?:fr|scr|opf)",
+  ].join("|")})$`,
+);
+
+// The text of a markup fragment as it shows on screen, at the same offsets: tags,
+// {expressions}, and elements a screen reader alone reads (a sr-only or visually-hidden
+// class token) with everything inside them, become spaces; a character reference keeps
+// a letter only if it stands for one (issue #1027). With a budget, the tag walks are
+// charged to it, and past SCAN_BUDGET the rest of the fragment reads as blank.
+function shownText(html, budget) {
+  let out = "";
+  const open = [];
+  let hiddenDepth = -1;
+  for (let i = 0; i < html.length; ) {
+    if (budget && budget.spent > SCAN_BUDGET) {
+      out += " ".repeat(html.length - i);
+      break;
+    }
+    if (html[i] === "<" && /[A-Za-z/]/.test(html[i + 1] || "")) {
+      const end = budget ? budgetedTagEnd(html, i + 1, budget) : tagEnd(html, i + 1);
+      if (end === -1) {
+        out += " ".repeat(html.length - i);
+        break;
+      }
+      const tag = html.slice(i, end + 1);
+      const name = /^<\/?([A-Za-z][\w.:-]*)/.exec(tag);
+      if (name && tag[1] === "/") {
+        const at = open.lastIndexOf(name[1]);
+        if (at !== -1) {
+          open.length = at;
+          if (hiddenDepth > at) hiddenDepth = -1;
+        }
+      } else if (name && !/\/\s*>$/.test(tag) && !VOID_TAG.test(name[1])) {
+        open.push(name[1]);
+        // An SVG title or description names the icon for a screen reader; it is not drawn.
+        if (hiddenDepth === -1 && /^(?:title|desc)$/.test(name[1])) hiddenDepth = open.length;
+        if (hiddenDepth === -1) {
+          for (const a of tag.slice(name[0].length, -1).matchAll(TAG_ATTRIBUTE)) {
+            if (a[1] !== "class" && a[1] !== "className") continue;
+            if (HIDDEN_CLASS.test(a[2] ?? a[3] ?? a[5] ?? a[6] ?? "")) hiddenDepth = open.length;
+            break;
+          }
+        }
+      }
+      out += " ".repeat(tag.length);
+      i = end + 1;
+    } else if (html[i] === "{") {
+      const end = closeOf(html, i);
+      out += " ".repeat(end - i);
+      i = end;
+    } else {
+      CHARACTER_REFERENCE.lastIndex = i;
+      const ref = html[i] === "&" ? CHARACTER_REFERENCE.exec(html) : null;
+      if (ref) {
+        const [whole, decimal, hex, name] = ref;
+        const point = decimal ? Number(decimal) : hex ? parseInt(hex, 16) : -1;
+        const letter = name
+          ? LETTER_REFERENCE.test(name)
+          : point <= 0x10ffff && /\p{L}/u.test(String.fromCodePoint(point));
+        out += (hiddenDepth === -1 && letter ? "x" : " ") + " ".repeat(whole.length - 1);
+        i += whole.length;
+        continue;
+      }
+      out += hiddenDepth === -1 ? html[i] : " ";
+      i++;
+    }
+  }
+  return out;
+}
+
+const ARROW_LABEL_TAGS = ["a", "Link", "NuxtLink", "RouterLink", "router-link", "button", "Button"];
+
+// Where a link or button label ends in an arrow alone in its own span, like Tailwind UI's
+// Learn more <span aria-hidden="true">&rarr;</span>: the index of the first letter the
+// label shows, once per such link (issue #1027).
+// One forward pass, with a stack of frames instead of recursion, so deep nesting cannot
+// overflow it. A code frame (a js file, a {expression}) skips strings, comments and
+// regexes, and a "<" there opens JSX only where jsxCanStart allows; a JSX element then
+// gets a markup frame until its own closing tag. In markup, each tag is read with
+// tagEnd, so tag-like text in a quoted attribute value stays part of its tag, a candidate
+// with an unexpected "<" (count<limit) is not a tag, and each attribute expression is
+// walked as code. A .ts file holds no JSX, and in code <T extends ...> is a type
+// parameter, not a tag. openers holds, per name, the ">" of the latest opening tag not
+// yet closed. The walk is charged to SCAN_BUDGET.
+function trailingArrowSpans(code, stack, file, arrow) {
+  const jsx = !/\.[cm]?ts$/i.test(file);
+  const astro = /\.astro$/i.test(file);
+  const afterSpan = new RegExp(`\\s*${arrow}\\s*</span\\s*>\\s*</(${ARROW_LABEL_TAGS.join("|")})\\s*>`, "uy");
+  const tagName = /<(\/?)([A-Za-z][\w:.-]*)(?=[\s/>])/y;
+  const fragment = /<(\/?)>/y;
+  const markupStop = /[<{]/g;
+  const openers = new Map();
+  const budget = { spent: 0 };
+  const hits = [];
+
+  // The "}" closing the template brace at `i`, or -1, read the way closeIndex reads it.
+  // One scan settles every brace it passes, so the file is read once however many never
+  // close.
+  const braceCloses = new Map();
+  function closes(i) {
+    if (braceCloses.has(i)) return braceCloses.get(i);
+    const open = [];
+    let quote = null;
+    for (let j = i; j < code.length; j++) {
+      const c = code[j];
+      if (quote) {
+        if (c === "\\") j++;
+        else if (c === quote || (c === "\n" && quote !== "`")) quote = null;
+      } else if ((c === '"' || c === "'" || c === "`") && !proseApostrophe(code, j)) quote = c;
+      else if (c === "{") open.push(j);
+      else if (c === "}" && open.length) {
+        braceCloses.set(open.pop(), j);
+        if (!open.length) {
+          budget.spent += j - i;
+          return j;
+        }
+      }
+    }
+    for (const j of open) braceCloses.set(j, -1);
+    budget.spent += code.length - i;
+    return -1;
+  }
+
+  // Reads the tag at `at` in the frames' context; the index after it, or -1 if no tag.
+  function readTag(at, frames, nesting) {
+    const top = frames[frames.length - 1];
+    fragment.lastIndex = at;
+    const frag = fragment.exec(code);
+    if (frag) {
+      if (!frag[1] && top.code) frames.push({ code: false, jsx: true, name: "", depth: 1 });
+      else if (!frag[1] && top.jsx && top.name === "") top.depth++;
+      else if (frag[1] && top.jsx && top.name === "" && --top.depth === 0) frames.pop();
+      return fragment.lastIndex;
+    }
+    tagName.lastIndex = at;
+    const tag = tagName.exec(code);
+    if (!tag) return -1;
+    const [whole, closing, name] = tag;
+    if (closing) {
+      const end = code.indexOf(">", at);
+      if (end === -1) return -1;
+      openers.delete(name);
+      if (top.jsx && top.name === name && --top.depth === 0) frames.pop();
+      return end + 1;
+    }
+    const attributesFrom = at + whole.length;
+    if (top.code && /^\s+extends\b/.test(code.slice(attributesFrom, attributesFrom + 40))) return -1;
+    const expressions = [];
+    const end = budgetedTagEnd(code, attributesFrom, budget, (open, close) => expressions.push([open, close]));
+    if (end === -1 || hasUnexpectedOpenAngle(code, attributesFrom, end, expressions)) return -1;
+    if (nesting < 200) {
+      // An attribute expression has its own links; they must not replace or close the
+      // openers around this tag.
+      const outer = new Map(openers);
+      for (const [open, close] of expressions) walk(open, close, { code: true, braces: 0 }, nesting + 1);
+      openers.clear();
+      for (const [key, value] of outer) openers.set(key, value);
+    }
+    if (/\/\s*$/.test(code.slice(attributesFrom, end))) return end + 1;
+    if (/^(?:script|style)$/i.test(name)) {
+      const rawEnd = new RegExp(`</${name}\\s*>`, "ig");
+      rawEnd.lastIndex = end + 1;
+      const close = rawEnd.exec(code);
+      budget.spent += (close ? close.index : code.length) - end;
+      if (top.code) frames.push({ code: false, jsx: true, name, depth: 1 });
+      return close ? close.index : code.length;
+    }
+    if (top.code) frames.push({ code: false, jsx: true, name, depth: 1 });
+    else if (top.jsx && top.name === name) top.depth++;
+    if (ARROW_LABEL_TAGS.includes(name)) {
+      openers.set(name, end);
+    } else if (name === "span") {
+      afterSpan.lastIndex = end + 1;
+      const arrowSpan = afterSpan.exec(code);
+      const open = arrowSpan ? openers.get(arrowSpan[1]) : undefined;
+      if (open !== undefined) {
+        const label = code.slice(open + 1, at);
+        budget.spent += label.length;
+        const letter = shownText(label, budget).search(/\p{L}/u);
+        if (letter !== -1) hits.push(open + 1 + letter);
+      }
+    }
+    return end + 1;
+  }
+
+  function walk(from, to, first, nesting) {
+    const frames = [first];
+    let i = from;
+    while (i < to && budget.spent <= SCAN_BUDGET) {
+      const top = frames[frames.length - 1];
+      if (top.code) {
+        const skipped = skipExpressionLiteral(code, i, to);
+        if (skipped !== i) {
+          budget.spent += skipped - i;
+          i = skipped;
+          continue;
+        }
+        const c = code[i];
+        if (c === "/" && regexInExpression(code, i)) {
+          const end = Math.min(skipRegex(code, i), to);
+          budget.spent += end - i;
+          i = end;
+          continue;
+        }
+        if (jsx && c === "<" && /[A-Za-z>]/.test(code[i + 1] ?? "") &&
+            (jsxCanStart(code, i) || /(?<![.\w$])export\s+default\s*$/.test(code.slice(Math.max(0, i - 40), i)))) {
+          const after = readTag(i, frames, nesting);
+          if (after !== -1) {
+            budget.spent += after - i;
+            i = after;
+            continue;
+          }
+        } else if (c === "{") {
+          top.braces++;
+        } else if (c === "}") {
+          if (top.braces > 0) top.braces--;
+          else if (frames.length > 1) frames.pop();
+        }
+        budget.spent++;
+        i++;
+        continue;
+      }
+      markupStop.lastIndex = i;
+      const stop = markupStop.exec(code);
+      if (!stop || stop.index >= to) break;
+      budget.spent += stop.index - i;
+      i = stop.index;
+      if (code[i] === "{") {
+        // A JSX child brace, or an Astro expression, is code that may hold markup. Other
+        // template braces ({{ x }}, {#if a}, {/if}) hold none, so the walk goes on after
+        // their "}", or after the "{" alone when it never closes.
+        const close = top.jsx ? 0 : closes(i);
+        if (top.jsx || (astro && close !== -1)) {
+          frames.push({ code: true, braces: 0 });
+          i++;
+        } else {
+          i = close === -1 ? i + 1 : close + 1;
+        }
+        continue;
+      }
+      const after = readTag(i, frames, nesting);
+      if (after === -1) {
+        i++;
+      } else {
+        budget.spent += after - i;
+        i = after;
+      }
+    }
+  }
+
+  walk(0, code.length, stack === "js" ? { code: true, braces: 0 } : { code: false, jsx: false }, 0);
+  return hits;
+}
+
+// One attribute of an opening tag: its name, then a "double", 'single', {"literal"},
+// {expression} or unquoted value. Walk a tag with it so a class="..." inside another
+// attribute's value or a JSX expression is not read as the element's own.
+const TAG_ATTRIBUTE = /([^\s=/>{}]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|\{\s*(["'`])([^"'`]*)\4\s*\}|\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}|([^\s>]+)))?/g;
+
 // An element whose class string makes it a card: Bootstrap's "card", or Tailwind's
 // rounded + border (or ring-1) + shadow (or bg-card). Variants such as hover: are ignored.
 function isClassCard(name, attributes) {
@@ -664,7 +940,7 @@ function isClassCard(name, attributes) {
   // Walk the attributes one by one, so a class="card" inside another attribute's value or a
   // JSX expression is not read as this element's class.
   let value;
-  for (const m of attributes.matchAll(/([^\s=/>{}]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|\{\s*(["'`])([^"'`]*)\4\s*\}|\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}|[^\s>]+))?/g)) {
+  for (const m of attributes.matchAll(TAG_ATTRIBUTE)) {
     if (m[1] === "class" || m[1] === "className") {
       value = m[2] ?? m[3] ?? m[5];
       break;
@@ -3061,9 +3337,15 @@ const rules = [
       // bg="green.500" /> are the same 8px dot.
       if (stack === "js" || stack === "web") {
         for (const b of matches(/<Badge\b[^>]*\bvariant\s*=\s*["']dot["']/g, code)) hits.push(b.index);
-        // antd's own stylesheet draws the dot with .ant-badge-status-dot.
-        for (const b of matches(/["'][^"'\n]*\bant-badge-status-dot\b[^"'\n]*["']/g, code)) hits.push(b.index);
+        // Quasar's <q-badge dot />, Vuetify's <v-badge dot /> and Mantine's <Indicator dot />
+        // are the same dot with no text.
+        for (const b of matches(/<[qv]-badge\b[^>]*\bdot\b|<Indicator\b[^>]*\bdot\b/g, code)) hits.push(b.index);
+        // antd's own stylesheet draws the dot with .ant-badge-status-dot, and PrimeVue's
+        // with .p-badge-dot.
+        for (const b of matches(/["'][^"'\n]*\b(?:ant-badge-status-dot|p-badge-dot|el-badge__content)\b[^"'\n]*["']/g, code)) hits.push(b.index);
         for (const b of matches(/<Box\b[^>]*\bboxSize\s*=\s*\{\s*2(?:\s*\.\s*0)?\s*\}[^>]*\bborderRadius\s*=\s*["']full["'][^>]*\bbg\s*=\s*["'](?:green|emerald|teal|blue|indigo|purple|red|orange|yellow|pink)\.\d{3}["']/g, code)) hits.push(b.index);
+        // Chakra's string spellings of the same 8px dot, with <Circle> or a sized <Box>.
+        for (const b of matches(/<(?:Circle|Box)\b[^>]*\b(?:size|boxSize|w|width)\s*=\s*["'](?:8px|0\.5rem)["'][^>]*\b(?:bg|background)\s*=\s*["'][a-z]+\.\d{3}["']/g, code)) hits.push(b.index);
       }
       // antd's <Badge status="success" /> draws the same 8px dot before its text.
       if (stack === "js" || stack === "web") {
@@ -3898,7 +4180,7 @@ const rules = [
         // receiver (inside apply) and with imported, unqualified COMPLEX_UNIT_*
         // constants; .dp.toSp() also runs on variables and expressions, not only
         // on literals, so the conversion suffix is matched on its own.
-        kotlin: /\bfontScale(?<!@\w*Preview\s*\([^()]{0,300}fontScale)\s*=\s*1(?:\.0+)?f\b|(?:\.|(?<![\w.]))dp\s*\.\s*toSp\s*\(|(?:\.|(?<![\w.]))setTextSize\s*\(\s*(?:TypedValue\s*\.\s*)?COMPLEX_UNIT_(?:DIP|PX)\b/,
+        kotlin: /\bfontScale(?<!@\w*Preview\s*\([^()]{0,300}fontScale)\s*=\s*1(?:\.0+)?[fF]\b|(?:\.|(?<![\w.]))dp\s*\.\s*toSp\s*\(|(?:\.|(?<![\w.]))setTextSize\s*\(\s*(?:TypedValue\s*\.\s*)?COMPLEX_UNIT_(?:DIP|PX)\b/,
       }[stack];
       // CodeRabbit follow-up on PR #701: blankComments keeps strings, so the
       // Kotlin patterns must not read string contents ("fontScale = 1f" inside
@@ -4005,7 +4287,15 @@ const rules = [
           popScope.lastIndex = open + 1;
           const args = [...expressionItems(dartCode, open + 1, closeOf(dartCode, open) - 1)].map((a) => a.trim());
           const canPopFalse = args.some((a) => /^canPop\s*:\s*false$/.test(a));
-          const hasCallback = args.some((a) => /^onPopInvoked(?:WithResult)?\s*:/.test(a));
+          // An empty callback body (issue #1040) does nothing on Back, exactly like the call
+          // without one. Kotlin's BackHandler {} is read the same way (#791).
+          const hasCallback = args.some((a) => {
+            const m = /^onPopInvoked(?:WithResult)?\s*:\s*([\s\S]*)$/.exec(a);
+            if (!m) return false;
+            const body = m[1].trim();
+            const block = /^(?:\([^)]*\)|\w+)?\s*(?:=>\s*)?\{([\s\S]*)\}$/.exec(body);
+            return !block || !/^\s*$/.test(block[1]);
+          });
           if (canPopFalse && !hasCallback) hits.push(m.index);
         }
         hits.sort((a, b) => a - b);
@@ -5342,7 +5632,7 @@ const rules = [
       let quotedIdx = 0;
       // MUI and Chakra layout components (Box, Stack, Flex, Grid, Typography) render a div, p or span (#713).
       // A list or description list (an FAQ as <dt onClick>) is no more reachable than an <li> (#849).
-      for (const m of matches(/<(?:div|span|li|ul|ol|dl|dt|dd|td|th|tr|img|a|article|section|h[1-6]|p|header|footer|figure|small|strong|em|b|i|svg|mark|code|time|blockquote|abbr|cite|kbd|samp|sub|sup|del|ins|Box|Stack|Flex|Grid|Typography|Card|Paper|List\.Item|Card\.Body|Tabs\.Tab|Menu\.Item|Accordion\.Item)(?=[\s/>])/, code)) {
+      for (const m of matches(/<(?:div|span|li|ul|ol|dl|dt|dd|td|th|tr|img|a|article|section|h[1-6]|p|header|footer|figure|small|strong|em|b|i|svg|mark|code|time|blockquote|abbr|cite|kbd|samp|sub|sup|del|ins|Box|Stack|Flex|Grid|Typography|Card|Paper|Avatar|Chip|List\.Item|Card\.Body|Tabs\.Tab|Menu\.Item|Accordion\.Item)(?=[\s/>])/, code)) {
         while (quotedIdx < quoted.length && quoted[quotedIdx][1] <= m.index) quotedIdx++;
         if (quotedIdx < quoted.length && m.index >= quoted[quotedIdx][0]) continue;
         if (budget.spent > SCAN_BUDGET) break;
@@ -6329,10 +6619,13 @@ const rules = [
     find({ code, stack }) {
       const sheets = stylesheets(code, stack);
       if (!sheets.length || sheets.some((s) => /:focus(?:-visible|-within)?(?![\w-])/.test(s.text))) return [];
-      const control = /(?:^|[\s>+~,(])(?:a|button|input|select|textarea|summary)(?![\w-])|\[role\s*=\s*["']?(?:button|link|tab|menuitem)|\.[\w-]*(?:btn|button|link|tab|nav|menu|cta)[\w-]*/i;
+      // "tab" counts only as its own word, so table and stable stay quiet; camelCase is split below (issue #1029).
+      const control = /(?:^|[\s>+~,(])(?:a|button|input|select|textarea|summary)(?![\w-])|\[role\s*=\s*["']?(?:button|link|tab|menuitem)|\.[\w-]*(?:btn|button|link|nav|menu|cta)[\w-]*/i;
+      const tabClass = /\.[\w-]*(?<![a-z])(?:tabs?|tablist|tabbar)(?![a-z])/i;
+      const words = (s) => s.replace(/([a-z])([A-Z])/g, "$1-$2").replace(/([A-Z])(?=[A-Z](?!s(?![a-z]))[a-z])/g, "$1-");
       for (const sheet of sheets) {
         for (const rule of styleRules(sheet.text)) {
-          if (!/:hover(?![\w-])/.test(rule.prelude) || !control.test(rule.prelude)) continue;
+          if (!/:hover(?![\w-])/.test(rule.prelude) || !(control.test(rule.prelude) || tabClass.test(words(rule.prelude)))) continue;
           if (!/(?:^|[;\s])(?:color|background(?:-color)?|border(?:-[a-z-]+)?|text-decoration(?:-[a-z-]+)?|box-shadow|outline(?:-[a-z-]+)?|fill|filter)\s*:/.test(sheet.text.slice(rule.start, rule.end))) continue;
           const at = sheet.text.lastIndexOf(rule.prelude, rule.start);
           return [sheet.offset + (at === -1 ? rule.start : at)];
@@ -6350,7 +6643,8 @@ const rules = [
     fix: "Set the whole heading one way. If a phrase matters, give it its own line or its own size, or say it in the sentence under the heading.",
     find({ code }) {
       const hits = [];
-      const colorClass = /(?:^|[\s"'`{])(?:[\w-]+:)*(?:text-(?!(?:xs|sm|base|lg|xl|[2-9]xl|left|center|right|justify|start|end|wrap|nowrap|balance|pretty|ellipsis|clip|inherit|current|transparent)\b)[a-z]+(?:-\d{2,3})?(?:\/\d+)?|text-\[#[\da-f]{3,8}\]|bg-[a-z]+-\d{2,3}|italic|underline|font-serif|accent|highlight|brand|primary|colored)(?![\w-])/i;
+      // Arbitrary colors: hex, color functions, color: and var(--x), and v4's text-(--x) (issue #1028).
+      const colorClass = /(?:^|[\s"'`{])(?:[\w-]+:)*(?:text-(?!(?:xs|sm|base|lg|xl|[2-9]xl|left|center|right|justify|start|end|wrap|nowrap|balance|pretty|ellipsis|clip|inherit|current|transparent)\b)[a-z]+(?:-\d{2,3})?(?:\/\d+)?|text-(?:\[(?:#[\da-f]{3,8}|color:[^\]\s]+|(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\([^\]\s]*\)|var\(--[^\]\s]*\))\]|\((?:color:)?--[\w-]+\))(?:\/\d+)?|bg-[a-z]+-\d{2,3}|italic|underline|font-serif|accent|highlight|brand|primary|colored)(?![\w-])/i;
       for (const m of matches(/<(h[1-3])(?=[\s>])/i, code)) {
         const open = tagEnd(code, m.index + 1);
         if (open === -1) continue;
@@ -6384,13 +6678,15 @@ const rules = [
     stacks: ["js", "web"],
     message: "Meta joined with middle dots, or an arrow glued to the end of a link or button label.",
     fix: "Put each piece of meta on its own line, in its own column, or after a label. Let the label say where it goes, without the arrow.",
-    find({ code }) {
+    find({ code, stack, file }) {
       const hits = [];
       const dot = "(?:[\\u00b7\\u2022]|&middot;|&#183;|&#xb7;|&bull;|&#8226;)";
       const piece = "[^<>\"'`{}\\n\\u00b7\\u2022&]{1,40}";
       for (const m of matches(new RegExp(`[\\p{L}\\p{N}]${piece}?\\s${dot}\\s${piece}\\s${dot}\\s[\\p{L}\\p{N}]`, "u"), code)) hits.push(m.index);
       const arrow = "(?:\\u2192|->|&rarr;|&#8594;|&#x2192;|\\u00bb|&raquo;|\\u2197|&nearr;)";
       for (const m of matches(new RegExp(`\\p{L}[^<>{}\\n]{0,60}?\\s${arrow}\\s*</(?:a|Link|NuxtLink|RouterLink|router-link|button|Button)\\s*>`, "u"), code)) hits.push(m.index);
+      // The arrow alone in its own span after the label, like Tailwind UI's (issue #1027).
+      hits.push(...trailingArrowSpans(code, stack, file, arrow));
       for (const m of matches(new RegExp(`["'\`]\\p{L}[^"'\`\\n<>]{0,40}\\s(?:\\u2192|\\u00bb)["'\`]`, "u"), code)) hits.push(m.index);
       return hits;
     },
@@ -6403,9 +6699,14 @@ const rules = [
     fix: "Use the real person, picture, or number, or mark the slot as a placeholder for the owner to fill. Never put a made-up face beside a quote.",
     find({ code }) {
       const hits = [];
-      const inPlaceholder = (index) => /placeholder\w*\s*[=:]\s*\{?\s*["'`][^"'`\n]*$/i.test(code.slice(code.lastIndexOf("\n", index) + 1, index));
+      const inPlaceholder = (index) => {
+        const before = code.slice(code.lastIndexOf("\n", index) + 1, index);
+        // Vue and Angular bindings wrap a string literal in an attribute quote.
+        return /placeholder\w*\s*[=:]\s*\{?\s*["'`][^"'`\n]*$/i.test(before) ||
+          /(?:^|\s)(?::placeholder|v-bind:placeholder|\[(?:attr\.)?placeholder\])\s*=\s*(?:"\s*'[^"'\n]*|'\s*"[^"'\n]*)$/i.test(before);
+      };
       const sources = [
-        /\b(?:i\.)?pravatar\.cc\b|\brandomuser\.me\/api\/portraits\b|\bthispersondoesnotexist\.com\b|\bxsgames\.co\/randomusers\b|\bavatar\.iran\.liara\.run\b|\bui-avatars\.com\b|\bdicebear\.com\b|\bfakeimg\.pl\b|\blorempixel\.com\b|\bplaceimg\.com\b|\bplacehold\.it\b|\bsource\.unsplash\.com\b|\bplacecage\.com\b|\bstevensegallery\.com\b|\bgenerated\.photos\b|\bfakestoreapi\.com\b|\b(?:via\.)?placeholder\.com\b|\bplacehold\.co\b|\bdummyimage\.com\b|\bplacekitten\.com\b|\bpicsum\.photos\b|\bloremflickr\.com\b|\blorem ipsum\b/i,
+        /\b(?:i\.)?pravatar\.cc\b|\brandomuser\.me\/api\/portraits\b|\bthispersondoesnotexist\.com\b|\bxsgames\.co\/randomusers\b|\bavatar\.iran\.liara\.run\b|\bui-avatars\.com\b|\bdicebear\.com\b|\bfakeimg\.pl\b|\blorempixel\.com\b|\bplaceimg\.com\b|\bplacehold\.it\b|\bsource\.unsplash\.com\b|\bplacecage\.com\b|\bstevensegallery\.com\b|\bgenerated\.photos\b|\bfakestoreapi\.com\b|\b(?:via\.)?placeholder\.com\b|\bplacehold\.co\b|\bdummyimage\.com\b|\bplacekitten\.com\b|\bpicsum\.photos\b|\bloremflickr\.com\b|\blorem\.space\b|\bplacebeard\.it\b|\bplacebear\.com\b|\bbaconmockup\.com\b|\bplacedog\.net\b|\bplace\.dog\b|\blorem ipsum\b/i,
         /\b(?:John|Jane) Doe\b|(?<![\w-])Acme\s(?:Inc|Corp|Corporation|Co|Ltd|LLC)\b|(?<![\w.,])\$?(?:123,456|1,234,567)(?![\d,])/,
       ];
       for (const re of sources) {
@@ -6435,10 +6736,10 @@ const rules = [
     severity: "noticeable",
     stacks: ["web", "css"],
     message: "Content hidden until a script adds a class. If the script fails or runs late, the page shows nothing there.",
-    fix: "Make it visible by default. Hide it only under a class the script sets first (.js .reveal), animate from visible with @starting-style, or drop the reveal.",
+    fix: "Make it visible by default. Hide it only under a class the script sets first (.js .reveal) or @media (scripting: enabled), animate from visible with @starting-style, or drop the reveal.",
     find({ code, stack }) {
       const hits = [];
-      const hides = /(?:^|[;\s])(?:opacity\s*:\s*0(?:\.0*)?%?|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?=;|$)/;
+      const hides = /(?:^|[;\s])(?:(opacity)\s*:\s*0(?:\.0*)?%?|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?=;|$)/;
       const shows = /(?:^|[;\s])(?:opacity\s*:\s*(?:1(?:\.0*)?|100%)|visibility\s*:\s*visible)\s*(?:!important\s*)?(?=;|$)/;
       const skip = /:(?:hover|focus|active|checked|disabled|empty|not|has|target|placeholder|invalid|focus-within|focus-visible|is|where)\b|::|\[(?:hidden|aria-|data-state|open|x-cloak)|(?:^|[\s.#])(?:html\.)?(?:js|has-js|js-enabled|no-js)(?![\w-])|-(?:enter|leave|appear|exit)(?:-from|-to|-active|-done)?(?![\w-])/i;
       const reveal = /\.[\w-]*(?:reveal|fade|animate|anim|in-?view|aos|on-?scroll|scroll-?in|slide-?(?:in|up)|stagger|observe|gsap)[\w-]*|\[data-(?:aos|animate|reveal|sal|scroll|anim|gsap)/i;
@@ -6447,12 +6748,27 @@ const rules = [
         if (/@starting-style\b|animation-timeline\s*:/.test(sheet.text)) continue;
         const rules = styleRules(sheet.text).map((r) => ({ ...r, body: sheet.text.slice(r.start, r.end) }));
         const shown = rules.filter((r) => shows.test(r.body)).flatMap((r) => splitCssValue(r.prelude, ",").map((s) => s.trim()));
+        // A no-script override keeps the same selector visible without JavaScript (#1032).
+        const noScript = rules.filter((r) => r.conditions.length === 1 && /^@media\s*\(\s*scripting\s*:\s*none\s*\)$/.test(r.conditions[0]));
+        const requiresScripting = (c) => /^@media\s+/i.test(c.trim())
+          && splitCssValue(c.trim().replace(/^@media\s+/i, ""), ",").every((b) => !/\b(?:or|not)\b/i.test(b) && /\(\s*scripting\s*:\s*enabled\s*\)/i.test(b));
         for (const r of rules) {
           const hide = hides.exec(r.body);
           if (!hide || /(?:^|[;\s])animation(?:-name)?\s*:/.test(r.body)) continue;
           if (r.conditions.some((c) => /prefers-reduced-motion\s*:\s*reduce|\bprint\b/.test(c))) continue;
+          if (r.conditions.some(requiresScripting)) continue;
+          const hideOpacity = /(?:^|[;\s])opacity\s*:\s*0(?:\.0*)?%?\s*(!important\s*)?(?=;|$)/.exec(r.body);
+          const hideVis = /(?:^|[;\s])visibility\s*:\s*hidden\s*(!important\s*)?(?=;|$)/.exec(r.body);
+          const restoresAll = (body) => (!hideOpacity || (hideOpacity[1]
+            ? /(?:^|[;\s])opacity\s*:\s*(?:1(?:\.0*)?|100%)\s*!important\s*(?=;|$)/
+            : /(?:^|[;\s])opacity\s*:\s*(?:1(?:\.0*)?|100%)\s*(?:!important\s*)?(?=;|$)/).test(body))
+            && (!hideVis || (hideVis[1]
+              ? /(?:^|[;\s])visibility\s*:\s*visible\s*!important\s*(?=;|$)/
+              : /(?:^|[;\s])visibility\s*:\s*visible\s*(?:!important\s*)?(?=;|$)/).test(body));
           const revealed = splitCssValue(r.prelude, ",").map((s) => s.trim()).some((s) => {
             if (!s || skip.test(s)) return false;
+            if (noScript.some((override) => override.start > r.start && restoresAll(override.body)
+              && splitCssValue(override.prelude, ",").some((selector) => selector.trim() === s))) return false;
             const last = lastCompound(s);
             if (!reveal.test(last)) return false;
             // AOS pairs two different classes: .aos-init hides and .aos-animate shows.
@@ -6515,7 +6831,10 @@ const rules = [
       if (!rtl) return [];
       if (/(?<![\w-])(?:rtl|ltr):|\[dir\s*=\s*["']?rtl|:dir\(\s*rtl\s*\)|\bI18nManager\b/.test(code)) return [];
       const hits = [];
-      const physical = /(?<![\w:\[-])-?(?:m[lr]|p[lr]|border-[lr]|rounded-[lr]|rounded-[tb][lr]|scroll-[mp][lr])-[\w.\[\]/]+|(?<![\w:-])(?:text|float)-(?:left|right)(?![\w-])|(?<![\w:-])-?(?:left|right)-[\w.\[\]/]+/;
+      // A responsive or state variant (md:, lg:, hover:) does not make the physical side right
+      // to left, so the lookbehind no longer skips a class behind one (issue #1034). The rtl:
+      // and ltr: variants returned above.
+      const physical = /(?<![\w\[-])-?(?:m[lr]|p[lr]|border-[lr]|rounded-[lr]|rounded-[tb][lr]|scroll-[mp][lr])-[\w.\[\]/]+|(?<![\w-])(?:text|float)-(?:left|right)(?![\w-])|(?<![\w-])-?(?:left|right)-[\w.\[\]/]+/;
       for (const m of matches(/(?:class|className)\s*=\s*(?:\{\s*)?(["'`])([^"'`\n]*)\1/, code)) {
         const hit = physical.exec(m[2]);
         if (hit) {
@@ -6525,7 +6844,10 @@ const rules = [
       }
       const sheets = stylesheets(code, stack);
       for (const sheet of sheets) {
-        const hit = /(?<![\w-])(?:(?:margin|padding|border)-(?:left|right)\s*:|text-align\s*:\s*(?:left|right)\b|float\s*:\s*(?:left|right)\b)/.exec(sheet.text);
+        // The physical offsets and corner radii are the same tell as the
+        // margins (reference/rtl.md); the logical inset-inline-*, inset and
+        // border-start-start-radius forms do not match (issue #1033).
+        const hit = /(?<![\w-])(?:(?:margin|padding|border)-(?:left|right)\s*:|(?:left|right)\s*:|border-(?:top|bottom)-(?:left|right)-radius\s*:|text-align\s*:\s*(?:left|right)\b|float\s*:\s*(?:left|right)\b)/.exec(sheet.text);
         if (hit) {
           hits.push(sheet.offset + hit.index);
           break;
@@ -6838,7 +7160,10 @@ function clipSnippet(text) {
 function scanSource(text, file, options = {}) {
   const stack = options.stack || stackForFile(file);
   if (!stack) return [];
-  const code = blankComments(blankTemplateComments(text, file), stack);
+  let code = blankComments(blankTemplateComments(text, file), stack);
+  // Android's tools: attributes exist only in the layout preview; the build strips them and the
+  // user never sees the value. Keep the offsets, blank the value (issue #1041).
+  if (stack === "xml") code = code.replace(/(\s)tools:[\w-]+\s*=\s*(?:"[^"]*"|'[^']*')/g, (m) => m.replace(/[^\n]/g, " "));
   // Issue #752: a file that declares the android namespace is Android whatever its root tag, read with comments blanked.
   if (stack === "xml" && !/<(?:LinearLayout|ConstraintLayout|TextView|FrameLayout|RelativeLayout|MaterialCardView|CardView|manifest|application|shape|gradient|resources|androidx\.|android\.support\.|com\.google\.android\.material\.)/.test(text) && !/xmlns:android\s*=\s*["']http:\/\/schemas\.android\.com\/apk\/res\/android["']/.test(code)) return [];
   const starts = lineStarts(text);
@@ -6922,7 +7247,11 @@ function scan(targets, opts = {}) {
         counted.add(rel);
         filesScanned++;
       }
-      const kind = opts.platform || projectKind(path.dirname(file), kindCache);
+      let kind = opts.platform || projectKind(path.dirname(file), kindCache);
+      // Native files cannot be a website just because its package.json is above them (issue #1039).
+      if (!opts.platform && kind === "web" && ["swift", "kotlin", "dart", "xml"].includes(stackForFile(file))) {
+        kind = "unknown";
+      }
       for (const finding of scanSource(text, rel, { ignoreRules, kind })) {
         const key = JSON.stringify([finding.file, finding.rule, finding.line, finding.message]);
         if (reported.has(key)) continue;
@@ -6958,18 +7287,21 @@ function skippedText(skipped) {
 
 // ---------- output ----------
 
+// "1 file", "2 files": the noun agrees with the number before it (#1035).
+const counted = (n, noun) => `${n} ${n === 1 ? noun : `${noun}s`}`;
+
 function formatText(result) {
   const { findings, filesScanned } = result;
   const out = [];
   if (findings.length === 0) {
     out.push(filesScanned === 0 && result.message
       ? result.message
-      : `Dr. Unslopovich found nothing in ${filesScanned} files. Suspicious, but fine.`);
+      : `Dr. Unslopovich found nothing in ${counted(filesScanned, "file")}. Suspicious, but fine.`);
   } else {
     const count = (s) => findings.filter((f) => f.severity === s).length;
     const files = new Set(findings.map((f) => f.file)).size;
     const parts = ["critical", "noticeable", "minor"].filter((s) => count(s)).map((s) => `${count(s)} ${s}`);
-    out.push(`${findings.length} findings in ${files} of ${filesScanned} files (${parts.join(", ")})`);
+    out.push(`${counted(findings.length, "finding")} in ${files} of ${counted(filesScanned, "file")} (${parts.join(", ")})`);
     const sorted = findings.slice().sort((a, b) => byCode(a.file, b.file) || a.line - b.line);
     const longestLine = new Map();
     for (const f of sorted) longestLine.set(f.file, Math.max(longestLine.get(f.file) || 0, String(f.line).length));
@@ -6986,7 +7318,7 @@ function formatText(result) {
   }
   if (result.skipped.length && filesScanned > 0) {
     const n = result.skipped.length;
-    out.push(`Skipped ${n} ${n === 1 ? "file" : "files"} over ${MAX_FILE_CHARS.toLocaleString("en-US")} characters: ${result.skipped.join(", ")}`);
+    out.push(`Skipped ${counted(n, "file")} over ${MAX_FILE_CHARS.toLocaleString("en-US")} characters: ${result.skipped.join(", ")}`);
   }
   out.push("Static checks only. Nothing was run, profiled, or tapped. A clean scan is not a clean bill of health.");
   return out.join("\n");
@@ -7145,7 +7477,8 @@ function main(argv) {
         return 1;
       }
       i++;
-      const ids = value.split(",").filter(Boolean);
+      // Trim whitespace around commas so prose-style lists like "a, b" work (issue #1036).
+      const ids = value.split(",").map((id) => id.trim()).filter(Boolean);
       if (!ids.length) {
         console.error("Missing value for --ignore. Pass rule ids separated by commas; see --list-rules.");
         return 1;

@@ -340,6 +340,22 @@ test("--ignore with a trailing comma ignores the empty id", () => {
   });
 });
 
+test("--ignore trims whitespace around comma-separated rule ids (issue #1036)", () => {
+  const swift = 'import SwiftUI\nstruct HomeView: View {\n  var body: some View {\n    Text("Welcome back!").ignoresSafeArea()\n  }\n}\n';
+  withTree({ "HomeView.swift": swift }, (root) => {
+    for (const spec of ["safe-area-off, welcome-back", " safe-area-off , welcome-back "]) {
+      const out = capture(() => main(["--ignore", spec, root, "--json"]));
+      assert.strictEqual(out.stderr, "");
+      assert.strictEqual(out.code, 0);
+      const ignored = JSON.parse(out.stdout).findings.filter((f) => ["safe-area-off", "welcome-back"].includes(f.rule));
+      assert.deepStrictEqual(ignored, []);
+    }
+    const blank = capture(() => main(["--ignore", " , ", root]));
+    assert.strictEqual(blank.code, 1);
+    assert.match(blank.stderr, /Missing value for --ignore/);
+  });
+});
+
 test("a repeated --sarif file is an error", () => {
   withTree({ "a.html": DIV + "\n" }, (root) => {
     const run = detect(["--sarif", "one.sarif", "--sarif", "two.sarif", root], root);

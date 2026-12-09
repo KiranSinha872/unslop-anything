@@ -74,6 +74,24 @@ test("test files and test folders are skipped unless --include-tests is given", 
   });
 });
 
+test("SwiftPM Tests/ and Xcode's *Tests/ and *UITests/ folders are test folders (issue #1038)", () => {
+  const view = 'import SwiftUI\n\nstruct HomeView: View {\n    var body: some View { Text("Welcome back") }\n}\n';
+  const files = {
+    "Sources/App/HomeView.swift": view,
+    "Tests/AppTests/Fixture.swift": view,
+    "MyAppTests/F.swift": view,
+    "MyAppUITests/Screens/Page.swift": view,
+    // A folder that merely ends in "test" in lowercase is app code.
+    "Contest/C.swift": view,
+  };
+  withTree(files, (root) => {
+    assert.deepStrictEqual(scanned(root, { platform: "mobile" }), [
+      "Contest/C.swift",
+      "Sources/App/HomeView.swift",
+    ]);
+  });
+});
+
 test("dependency, build and hidden folders are not scanned", () => {
   const skipped = [
     "node_modules", ".git", "Pods", "build", "dist", ".expo", ".dart_tool", "DerivedData", ".gradle",
@@ -956,7 +974,7 @@ test("the text report of a clean scan and the machine-readable outputs keep thei
   withTree({ "A.ts": "const a = 1;\n", "B.ts": OOPS }, (root) => {
     const clean = run([path.join(root, "A.ts"), "--platform", "universal"]);
     assert.strictEqual(clean.code, 0);
-    assert.strictEqual(clean.out.split("\n")[0], "Dr. Unslopovich found nothing in 1 files. Suspicious, but fine.");
+    assert.strictEqual(clean.out.split("\n")[0], "Dr. Unslopovich found nothing in 1 file. Suspicious, but fine.");
     assert.ok(clean.out.includes("Static checks only."));
     const dirty = run([path.join(root, "B.ts"), "--platform", "universal"], { cwd: root });
     const rule = rules.find((r) => r.id === "oops-error");
@@ -966,6 +984,16 @@ test("the text report of a clean scan and the machine-readable outputs keep thei
     assert.ok(run(["--list-rules", "--json"]).out.startsWith("[\n  {\n    \"id\""));
     const sarifToStdout = run([root, "--sarif", "--platform", "universal"]);
     assert.strictEqual(JSON.parse(sarifToStdout.out).runs[0].results.length, 1);
+  });
+});
+
+test("the text report's first line puts each noun in the number before it (issue #1035)", () => {
+  withTree({ "A.ts": "const a = 1;\n", "B.ts": OOPS, "C.ts": "const c = 1;\n" }, (root) => {
+    const rule = rules.find((r) => r.id === "oops-error");
+    const first = (...files) => run([...files.map((f) => path.join(root, f)), "--platform", "universal"]).out.split("\n")[0];
+    assert.strictEqual(first("B.ts"), `1 finding in 1 of 1 file (1 ${rule.severity})`);
+    assert.strictEqual(first("A.ts", "B.ts", "C.ts"), `1 finding in 1 of 3 files (1 ${rule.severity})`);
+    assert.strictEqual(first("A.ts", "C.ts"), "Dr. Unslopovich found nothing in 2 files. Suspicious, but fine.");
   });
 });
 
